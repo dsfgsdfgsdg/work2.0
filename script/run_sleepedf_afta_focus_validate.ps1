@@ -1,0 +1,183 @@
+param(
+    [int]$Gpu = 0,
+    [string[]]$Seeds = @("1234", "2024", "3407"),
+    [int]$Epochs = 50,
+    [int]$BatchSize = 16,
+    [double]$Lr = 1e-4,
+    [string]$DataDir = "Dataset/SleepEDF",
+    [string]$Problem = "SleepEDF",
+    [string]$PythonExe = "E:\anaconda3\envs\eeg2rep\python.exe"
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+$timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+$logRoot = Join-Path $root ("Results\ablation_logs\sleepedf_afta_focus_validate_${Epochs}ep_" + $timestamp)
+New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
+
+if (-not [System.IO.Path]::IsPathRooted($PythonExe)) {
+    $cmd = Get-Command $PythonExe -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        $PythonExe = $cmd.Source
+    }
+}
+if (-not (Test-Path $PythonExe)) {
+    throw "Python executable not found: $PythonExe"
+}
+Write-Host "Using Python: $PythonExe"
+
+$normalizedSeeds = @()
+foreach ($s in $Seeds) {
+    if ($null -eq $s) { continue }
+    $parts = $s.ToString().Split(",", [System.StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($p in $parts) {
+        $seedText = $p.Trim()
+        if ($seedText.Length -gt 0) {
+            $normalizedSeeds += $seedText
+        }
+    }
+}
+if ($normalizedSeeds.Count -eq 0) {
+    throw "No valid seeds provided."
+}
+
+$baseArgs = @(
+    "--Training_mode", "Rep-Learning",
+    "--problem", $Problem,
+    "--data_dir", $DataDir,
+    "--epochs", $Epochs,
+    "--batch_size", $BatchSize,
+    "--lr", $Lr,
+    "--gpu", $Gpu,
+    "--patch_size", "25",
+    "--layers", "2",
+    "--pre_layers", "1",
+    "--num_heads", "4",
+    "--eeg2rep_method", "enhanced",
+    "--spectral_module", "afta",
+    "--use_samg", "1",
+    "--use_temporal", "0",
+    "--use_vicreg", "0",
+    "--use_orthogonal", "0",
+    "--use_content", "0",
+    "--mask_strategy", "topk",
+    "--mask_ratio", "0.40",
+    "--samg_entropy_weight", "0.0",
+    "--samg_spectral_fusion", "gated",
+    "--samg_spectral_scale", "1.0",
+    "--samg_spectral_align_weight", "0.01",
+    "--samg_semantic_source", "shallow",
+    "--samg_semantic_layers", "1",
+    "--samg_spectral_guidance_epochs", "20",
+    "--hard_negative_k", "0",
+    "--classifier_mode", "full_spectral",
+    "--key_metric", "accuracy",
+    "--finetune_freeze_backbone", "0",
+    "--finetune_lr", "1e-4",
+    "--finetune_head_lr_mult", "1",
+    "--finetune_weight_decay", "0"
+)
+
+function Parse-MetricsFromLog {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LogPath
+    )
+
+    $lpAcc = ""
+    $testAcc = ""
+    $testF1 = ""
+    $testAuroc = ""
+    $testAuprc = ""
+
+    if (-not (Test-Path $LogPath)) {
+        return @{
+            linear_probe_best = $lpAcc
+            test_accuracy = $testAcc
+            test_f1 = $testF1
+            test_auroc = $testAuroc
+            test_auprc = $testAuprc
+        }
+    }
+
+    $lpLine = Select-String -Path $LogPath -Pattern "线性探测最佳测试准确率:\s*([0-9.]+)" | Select-Object -Last 1
+    if ($null -ne $lpLine -and $lpLine.Matches.Count -gt 0) {
+        $lpAcc = $lpLine.Matches[0].Groups[1].Value
+    }
+
+    $summaryLine = Select-String -Path $LogPath -Pattern "Best Model Test Summary:.*" | Select-Object -Last 1
+    if ($null -ne $summaryLine) {
+        $line = $summaryLine.Line
+
+        $accMatch = [regex]::Match($line, "accuracy:\s*([0-9.]+)")
+        if ($accMatch.Success) { $testAcc = $accMatch.Groups[1].Value }
+
+        $f1Match = [regex]::Match($line, "f1:\s*([0-9.]+)")
+        if ($f1Match.Success) { $testF1 = $f1Match.Groups[1].Value }
+
+        $aurocMatch = [regex]::Match($line, "AUROC:\s*([0-9.]+)")
+        if ($aurocMatch.Success) { $testAuroc = $aurocMatch.Groups[1].Value }
+
+        $auprcMatch = [regex]::Match($line, "AUPRC:\s*([0-9.]+)")
+        if ($auprcMatch.Success) { $testAuprc = $auprcMatch.Groups[1].Value }
+    }
+
+    return @{
+        linear_probe_best = $lpAcc
+        test_accuracy = $testAcc
+        test_f1 = $testF1
+        test_auroc = $testAuroc
+        test_auprc = $testAuprc
+    }
+}
+
+$summary = @()
+
+foreach ($seed in $normalizedSeeds) {
+    $runName = ("seed_" + $seed + "__03_afta_align_001")
+    $logPath = Join-Path $logRoot ($runName + ".log")
+    $errPath = Join-Path $logRoot ($runName + ".err.log")
+    $args = @("main.py") + $baseArgs + @("--seed", $seed)
+
+    Write-Host "=================================================="
+    Write-Host "Running: $runName"
+    Write-Host "Log: $logPath"
+    Write-Host "=================================================="
+
+    $proc = Start-Process -FilePath $PythonExe `
+        -ArgumentList $args `
+        -NoNewWindow `
+        -Wait `
+        -PassThru `
+        -RedirectStandardOutput $logPath `
+        -RedirectStandardError $errPath
+
+    $metrics = Parse-MetricsFromLog -LogPath $logPath
+
+    $summary += [PSCustomObject]@{
+        run_name = $runName
+        seed = $seed
+        spectral_module = "afta"
+        mask_ratio = "0.40"
+        samg_spectral_scale = "1.0"
+        samg_spectral_align_weight = "0.01"
+        linear_probe_best = $metrics["linear_probe_best"]
+        test_accuracy = $metrics["test_accuracy"]
+        test_f1 = $metrics["test_f1"]
+        test_auroc = $metrics["test_auroc"]
+        test_auprc = $metrics["test_auprc"]
+        exit_code = $proc.ExitCode
+        stdout_log = $logPath
+        stderr_log = $errPath
+    }
+}
+
+$summaryPath = Join-Path $logRoot "run_summary.csv"
+$summary | Export-Csv -Path $summaryPath -NoTypeInformation -Encoding UTF8
+
+Write-Host ""
+Write-Host "All runs finished."
+Write-Host "Summary: $summaryPath"
+Write-Host "Log dir: $logRoot"
